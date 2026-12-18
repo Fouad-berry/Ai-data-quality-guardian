@@ -1,10 +1,17 @@
 import io
 import logging
 from collections import Counter
+from datetime import datetime, timezone
+from uuid import UUID
 
 import pandas as pd
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from sqlalchemy.orm import Session
+
+from backend.app.core.database import get_db
+from backend.app.models.analysis import Analysis
+from backend.app.models.anomaly import Anomaly
 
 from backend.app.services.profiling import DataProfiler
 from backend.app.services.validation import DataQualityEngine
@@ -17,7 +24,6 @@ from backend.app.services.ai_explainer import AIExplainer
 # ==========================================
 
 logging.basicConfig(level=logging.INFO)
-
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
@@ -26,7 +32,38 @@ app = FastAPI(
     version="1.0.0"
 )
 
-MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
+MAX_FILE_SIZE = 50 * 1024 * 1024
+
+
+# ==========================================
+# JSON SERIALIZATION HELPER
+# ==========================================
+
+def convert_to_python(value):
+    """
+    Convertit les types Pandas/NumPy en types Python
+    compatibles avec JSON et PostgreSQL JSONB.
+    """
+
+    if isinstance(value, dict):
+        return {
+            str(key): convert_to_python(val)
+            for key, val in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [convert_to_python(item) for item in value]
+
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+
+    if hasattr(value, "item"):
+        return convert_to_python(value.item())
+
+    if pd.isna(value):
+        return None
+
+    return value
 
 
 # ==========================================
@@ -35,7 +72,6 @@ MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
 
 @app.get("/")
 def root():
-
     return {
         "application": "AI Data Quality Guardian",
         "status": "running",
@@ -45,10 +81,7 @@ def root():
 
 @app.get("/health")
 def health():
-
-    return {
-        "status": "healthy"
-    }
+    return {"status": "healthy"}
 
 
 # ==========================================
@@ -56,19 +89,22 @@ def health():
 # ==========================================
 
 @app.post("/api/v1/analyze")
-def analyze_dataset(file: UploadFile = File(...)):
+def analyze_dataset(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
 
     logger.info("Starting dataset analysis: %s", file.filename)
 
-    # 1. Validate file
-
-    if not file.filename or not file.filename.lower().endswith(".csv"):
-        raise HTTPException(
-            status_code=400,
-            detail="Only CSV files are supported."
-        )
-
     try:
+
+        # 1. Validate file
+
+        if not file.filename or not file.filename.lower().endswith(".csv"):
+            raise HTTPException(
+                status_code=400,
+                detail="Only CSV files are supported."
+            )
 
         # 2. Read uploaded file
 
@@ -109,13 +145,11 @@ def analyze_dataset(file: UploadFile = File(...)):
         # 3. Data profiling
 
         profiler = DataProfiler()
-
         profiling_report = profiler.profile_dataframe(df)
 
         # 4. Data quality validation
 
         quality_engine = DataQualityEngine()
-
         quality_report = quality_engine.validate(df)
 
         # 5. Quality scoring
@@ -155,12 +189,80 @@ def analyze_dataset(file: UploadFile = File(...)):
         except Exception:
 
             logger.exception("AI analysis failed")
-
             ai_status = "unavailable"
 
-        # 8. Build response
+        # ======================================
+        # 8. SAVE ANALYSIS IN POSTGRESQL
+        # ======================================
+
+        analysis = Analysis(
+
+            filename=file.filename,
+
+            total_rows=len(df),
+
+            total_columns=len(df.columns),
+
+            total_anomalies=quality_report["total_anomalies"],
+
+            affected_rows=quality_report["affected_rows"],
+
+            quality_score=scoring_report["overall_score"],
+
+            status=scoring_report["status"],
+
+            profiling=convert_to_python({
+                "dataset": profiling_report["dataset"],
+                "columns": profiling_report["columns"]
+            }),
+
+            scoring=convert_to_python(scoring_report),
+
+            ai_analysis=ai_analysis
+
+        )
+
+        # Add the analysis to the current transaction
+        db.add(analysis)
+
+        # Generate its UUID before creating anomaly records
+        db.flush()
+
+        # Create anomaly records linked to this analysis
+        anomaly_records = [
+
+            Anomaly(
+                analysis_id=analysis.id,
+                row_id=int(anomaly["row_id"]),
+                column=str(anomaly["column"]),
+                anomaly_type=str(anomaly["anomaly_type"]),
+                severity=str(anomaly["severity"]),
+                message=str(anomaly["message"])
+            )
+
+            for anomaly in anomalies
+
+        ]
+
+        db.add_all(anomaly_records)
+
+        # Commit analysis and anomalies together
+        db.commit()
+
+        logger.info(
+            "Analysis saved in PostgreSQL: %s",
+            analysis.id
+        )
+
+        # ======================================
+        # 9. BUILD RESPONSE
+        # ======================================
 
         response = {
+
+            "analysis_id": str(analysis.id),
+
+            "created_at": analysis.created_at.isoformat(),
 
             "filename": file.filename,
 
@@ -204,38 +306,39 @@ def analyze_dataset(file: UploadFile = File(...)):
         return response
 
     except HTTPException:
+        db.rollback()
         raise
 
     except pd.errors.EmptyDataError:
-
+        db.rollback()
         raise HTTPException(
             status_code=400,
             detail="The uploaded CSV is empty or invalid."
         )
 
     except pd.errors.ParserError:
-
+        db.rollback()
         raise HTTPException(
             status_code=400,
             detail="Unable to parse the CSV file."
         )
 
     except UnicodeDecodeError:
-
+        db.rollback()
         raise HTTPException(
             status_code=400,
             detail="Unsupported file encoding. Please use UTF-8."
         )
 
     except ValueError as error:
-
+        db.rollback()
         raise HTTPException(
             status_code=422,
             detail=str(error)
         )
 
     except Exception:
-
+        db.rollback()
         logger.exception("Dataset analysis failed")
 
         raise HTTPException(
@@ -244,5 +347,4 @@ def analyze_dataset(file: UploadFile = File(...)):
         )
 
     finally:
-
         file.file.close()
