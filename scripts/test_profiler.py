@@ -1,14 +1,18 @@
+import sys
 import json
 import pandas as pd
 
 from pathlib import Path
 
+# Add project root to Python path
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+sys.path.insert(0, str(ROOT_DIR))
+
 from backend.app.services.profiling import DataProfiler
 
 
 # Load dataset
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DATA_PATH = (
     ROOT_DIR / "data" / "raw"
