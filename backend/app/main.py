@@ -1,12 +1,13 @@
 import io
 import logging
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID
 
 import pandas as pd
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.app.core.database import get_db
@@ -40,10 +41,6 @@ MAX_FILE_SIZE = 50 * 1024 * 1024
 # ==========================================
 
 def convert_to_python(value):
-    """
-    Convertit les types Pandas/NumPy en types Python
-    compatibles avec JSON et PostgreSQL JSONB.
-    """
 
     if isinstance(value, dict):
         return {
@@ -72,6 +69,7 @@ def convert_to_python(value):
 
 @app.get("/")
 def root():
+
     return {
         "application": "AI Data Quality Guardian",
         "status": "running",
@@ -81,7 +79,10 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+
+    return {
+        "status": "healthy"
+    }
 
 
 # ==========================================
@@ -191,9 +192,7 @@ def analyze_dataset(
             logger.exception("AI analysis failed")
             ai_status = "unavailable"
 
-        # ======================================
-        # 8. SAVE ANALYSIS IN POSTGRESQL
-        # ======================================
+        # 8. Create analysis record
 
         analysis = Analysis(
 
@@ -222,13 +221,14 @@ def analyze_dataset(
 
         )
 
-        # Add the analysis to the current transaction
         db.add(analysis)
 
-        # Generate its UUID before creating anomaly records
+        # Generate the analysis UUID
+
         db.flush()
 
-        # Create anomaly records linked to this analysis
+        # 9. Create anomaly records
+
         anomaly_records = [
 
             Anomaly(
@@ -246,7 +246,8 @@ def analyze_dataset(
 
         db.add_all(anomaly_records)
 
-        # Commit analysis and anomalies together
+        # Save everything in one transaction
+
         db.commit()
 
         logger.info(
@@ -254,11 +255,9 @@ def analyze_dataset(
             analysis.id
         )
 
-        # ======================================
-        # 9. BUILD RESPONSE
-        # ======================================
+        # 10. Build response
 
-        response = {
+        return {
 
             "analysis_id": str(analysis.id),
 
@@ -298,47 +297,51 @@ def analyze_dataset(
 
         }
 
-        logger.info(
-            "Analysis completed successfully: %s",
-            file.filename
-        )
-
-        return response
-
     except HTTPException:
+
         db.rollback()
         raise
 
     except pd.errors.EmptyDataError:
+
         db.rollback()
+
         raise HTTPException(
             status_code=400,
             detail="The uploaded CSV is empty or invalid."
         )
 
     except pd.errors.ParserError:
+
         db.rollback()
+
         raise HTTPException(
             status_code=400,
             detail="Unable to parse the CSV file."
         )
 
     except UnicodeDecodeError:
+
         db.rollback()
+
         raise HTTPException(
             status_code=400,
             detail="Unsupported file encoding. Please use UTF-8."
         )
 
     except ValueError as error:
+
         db.rollback()
+
         raise HTTPException(
             status_code=422,
             detail=str(error)
         )
 
     except Exception:
+
         db.rollback()
+
         logger.exception("Dataset analysis failed")
 
         raise HTTPException(
@@ -347,4 +350,175 @@ def analyze_dataset(
         )
 
     finally:
+
         file.file.close()
+
+
+# ==========================================
+# ANALYSIS HISTORY
+# ==========================================
+
+@app.get("/api/v1/analyses")
+def get_analyses(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db)
+):
+
+    total = db.query(func.count(Analysis.id)).scalar()
+
+    analyses = (
+        db.query(Analysis)
+        .order_by(Analysis.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return {
+
+        "total": total,
+
+        "limit": limit,
+
+        "offset": offset,
+
+        "results": [
+
+            {
+                "id": str(analysis.id),
+                "filename": analysis.filename,
+                "total_rows": analysis.total_rows,
+                "total_columns": analysis.total_columns,
+                "total_anomalies": analysis.total_anomalies,
+                "affected_rows": analysis.affected_rows,
+                "quality_score": analysis.quality_score,
+                "status": analysis.status,
+                "created_at": analysis.created_at.isoformat()
+            }
+
+            for analysis in analyses
+
+        ]
+
+    }
+
+
+# ==========================================
+# ANALYSIS DETAIL
+# ==========================================
+
+@app.get("/api/v1/analyses/{analysis_id}")
+def get_analysis(
+    analysis_id: UUID,
+    db: Session = Depends(get_db)
+):
+
+    analysis = (
+        db.query(Analysis)
+        .filter(Analysis.id == analysis_id)
+        .first()
+    )
+
+    if not analysis:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Analysis not found."
+        )
+
+    return {
+
+        "id": str(analysis.id),
+
+        "filename": analysis.filename,
+
+        "total_rows": analysis.total_rows,
+
+        "total_columns": analysis.total_columns,
+
+        "total_anomalies": analysis.total_anomalies,
+
+        "affected_rows": analysis.affected_rows,
+
+        "quality_score": analysis.quality_score,
+
+        "status": analysis.status,
+
+        "profiling": analysis.profiling,
+
+        "scoring": analysis.scoring,
+
+        "ai_analysis": analysis.ai_analysis,
+
+        "created_at": analysis.created_at.isoformat()
+
+    }
+
+
+# ==========================================
+# ANALYSIS ANOMALIES
+# ==========================================
+
+@app.get("/api/v1/analyses/{analysis_id}/anomalies")
+def get_analysis_anomalies(
+    analysis_id: UUID,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db)
+):
+
+    analysis = (
+        db.query(Analysis)
+        .filter(Analysis.id == analysis_id)
+        .first()
+    )
+
+    if not analysis:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Analysis not found."
+        )
+
+    total = (
+        db.query(func.count(Anomaly.id))
+        .filter(Anomaly.analysis_id == analysis_id)
+        .scalar()
+    )
+
+    anomalies = (
+        db.query(Anomaly)
+        .filter(Anomaly.analysis_id == analysis_id)
+        .order_by(Anomaly.id.asc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return {
+
+        "analysis_id": str(analysis_id),
+
+        "total": total,
+
+        "limit": limit,
+
+        "offset": offset,
+
+        "results": [
+
+            {
+                "id": anomaly.id,
+                "row_id": anomaly.row_id,
+                "column": anomaly.column,
+                "anomaly_type": anomaly.anomaly_type,
+                "severity": anomaly.severity,
+                "message": anomaly.message
+            }
+
+            for anomaly in anomalies
+
+        ]
+
+    }
